@@ -25,7 +25,6 @@ def _print_preflight(report):
     print(f"  size        : {image.size} bytes")
     print(f"  sha256      : {image.sha256}")
     print(f"  version     : {image.fw_version_str}")
-    print(f"  code size   : {image.code_size} bytes  (this is what is sent)")
     print()
     print("platform")
     print(f"  dev_state   : {report.dev_state}")
@@ -33,7 +32,7 @@ def _print_preflight(report):
     print(f"  updatable   : {report.updatable_size} bytes")
     print(f"  local update: {'ENABLED' if report.local_update_enabled else 'DISABLED'}")
     for name, version in report.installed_iups:
-        print(f"  installed   : {name} {version}")
+        print(f"  ME IUP      : {name} {version}")
     print()
     if report.problems:
         print("GATES FAILED")
@@ -118,7 +117,7 @@ def main(argv=None):
                   f"{flash.status_text(status)}")
         if discovered is None:
             env = update.FWU_ENV_MANUFACTURING
-            print(f"  indeterminate; using {env} from the CSME 12 reference.")
+            print(f"  indeterminate; using {env} from the reference.")
             print("  A wrong value is rejected by the ME, so this fails closed.")
         else:
             env = discovered
@@ -127,10 +126,14 @@ def main(argv=None):
 
     oem = bytes.fromhex(args.oem_id) if args.oem_id else None
 
-    payload, used = report.image.update_stream()
-    print("update stream (concatenated code partitions, no header)")
+    # The IUP set and order come from the live ME (FWU 0x1A), as the native
+    # tool does. Mandatory FTPR/NFTP/RBEP lead, then those IUPs.
+    iup_names = [name for name, _v in report.installed_iups]
+    payload, used = report.image.update_stream(iup_names)
+    print("update stream (native order: FTPR, NFTP, RBEP, then ME 0x1A IUPs)")
     for name, offset, length in used:
         print(f"  {name:<5} src {offset:#09x}  {length:>8} B")
+    print(f"  ME IUP order: {', '.join(iup_names) or '(none reported)'}")
     print(f"  total       : {len(payload)} bytes, "
           f"from a {report.image.size} byte file")
     print()

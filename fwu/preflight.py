@@ -16,14 +16,17 @@ from dataclasses import dataclass, field
 FPT_SIGNATURE = b"$FPT"
 MN2_SIGNATURE = b"$MN2"
 
-# Partitions the ME requires in a full-update image.
-MANDATORY = ("FTPR", "NFTP", "RBEP")
+# The fixed lead of a full update, in the exact order Intel's v15 Linux
+# FWUpdLcl streams it: the literal "FTPR" then the name table at rodata
+# 0x2b308 ("FTPR NFTP RBEP"). Missing-from-image is a hard error.
+MANDATORY_STREAM_ORDER = ("FTPR", "NFTP", "RBEP")
 
-# Independent Update Partitions that must be stitched in for CSME 12+.
+# IUP names the native tool never streams even when the ME lists them
+# (0x17802: compared against "LOCL" 0x4c434f4c and "WCOD" 0x444f4357).
+IUP_SKIP = frozenset({"LOCL", "WCOD"})
+
+# Independent Update Partitions a full image is expected to carry.
 REQUIRED_IUPS = ("PMCP", "PCHC")
-
-# Partitions making up the updatable code the ME reports via FWU command 0x18.
-CODE_PARTITIONS = ("IVBP", "RBEP", "FTPR", "NFTP", "PMCP", "PPHY", "PCHC")
 
 _FPT_ENTRY_LEN = 0x20
 
@@ -77,12 +80,6 @@ class Image:
         return None
 
     @property
-    def code_size(self) -> int:
-        """Sum of updatable code partitions, as FWU command 0x18 reports it."""
-        return sum(p.length for p in self.partitions
-                   if p.name in CODE_PARTITIONS and p.present)
-
-    @property
     def fw_version(self) -> tuple:
         """Operational firmware version, from the manifest inside FTPR."""
         ftpr = self.partition("FTPR")
@@ -97,27 +94,52 @@ class Image:
     def fw_version_str(self) -> str:
         return ".".join(str(v) for v in self.fw_version)
 
-    def update_stream(self):
-        """Assemble the bytes the ME expects to receive.
+    def stream_order(self, iup_inventory):
+        """The partitions to stream, in the native tool's order.
 
-        The ME is not sent the image file. Intel's own tool allocates a buffer
-        the size of the summed partition lengths and concatenates the selected
-        partitions into it, with no header, then declares that total as the
-        FWU_START image length. In the v15 Linux build this is the loop at
-        0x16f4d (sum the sizes), the malloc at 0x16fe9, and the copy loop at
-        0x17048.
+        Mirrors Intel's v15 Linux FWUpdLcl full-update builder (0x17600):
 
-        Sending the raw file instead is what earns "Wrong structure of Update
-        Image" (status 0x2C9) at FWU_END: every chunk is accepted, because the
-        ME only parses the assembled result once it has all of it.
+          1. a fixed lead of FTPR, NFTP, RBEP (0x2b308); each MUST be present;
+          2. then one entry per IUP the ME reports via FWU 0x1A, in the ME's
+             order, skipping LOCL/WCOD (0x17802) and skipping any IUP that is
+             not present in this image (0x17150 returns found=0 -> the caller
+             logs and moves on).
 
-        Returns (payload, [(name, offset, length), ...]).
+        This is image x live-ME: the IUP set and order come from the running
+        ME, not from the image or a static list. `iup_inventory` is the ordered
+        list of IUP names from fwu.get_iup_inventory.
+
+        Returns a list of Partition, in stream order.
         """
-        chunks = []
-        used = []
-        for part in self.partitions:
-            if part.name not in CODE_PARTITIONS or not part.present:
+        order = []
+        for name in MANDATORY_STREAM_ORDER:
+            p = self.partition(name)
+            if p is None:
+                raise ImageError(
+                    f"mandatory partition {name} missing from image")
+            order.append(p)
+        for name in iup_inventory:
+            if name in IUP_SKIP:
                 continue
+            p = self.partition(name)
+            if p is None:
+                continue   # native skips an inventoried IUP absent here
+            order.append(p)
+        return order
+
+    def update_stream(self, iup_inventory):
+        """Assemble the bytes the ME expects, in the native order.
+
+        The ME is not sent the image file. The native tool allocates a buffer
+        the size of the summed selected-partition lengths and concatenates them
+        with no header (sum at 0x16f4d, malloc 0x16fe9, copy 0x17048), then
+        declares that total as the FWU_START image length.
+
+        `iup_inventory` is the ordered IUP-name list from the live ME (FWU
+        0x1A). Returns (payload, [(name, offset, length), ...]).
+        """
+        chunks, used = [], []
+        for part in self.stream_order(iup_inventory):
             end = part.offset + part.length
             if end > self.size:
                 # Intel refuses the same way, its error 0x1F9, at 0x170a0.
@@ -128,14 +150,8 @@ class Image:
             used.append((part.name, part.offset, part.length))
 
         if not chunks:
-            raise ImageError("no updatable code partitions found in image")
-
-        payload = b"".join(chunks)
-        if len(payload) != self.code_size:
-            raise ImageError(
-                f"assembled {len(payload)} B but code partitions total "
-                f"{self.code_size} B")
-        return payload, used
+            raise ImageError("no partitions to stream")
+        return b"".join(chunks), used
 
 
 def _parse_manifest_at(data, sig_offset):
@@ -192,7 +208,7 @@ def check_structure(image: Image) -> list:
     """Structural gates. Returns failure strings; empty list means pass."""
     problems = []
 
-    for name in MANDATORY:
+    for name in MANDATORY_STREAM_ORDER:
         if image.partition(name) is None:
             problems.append(f"mandatory partition {name} missing")
 
@@ -212,11 +228,15 @@ def check_structure(image: Image) -> list:
     return problems
 
 
-def check_against_platform(image: Image, running_version, updatable_size) -> list:
-    """Gates comparing the image against what the ME reports.
+def check_against_platform(image: Image, running_version) -> list:
+    """Gates comparing the image against the ME's running version.
 
-    running_version is the operational version as a 4-tuple. updatable_size is
-    the value FWU command 0x18 returned, or None to skip that gate.
+    running_version is the operational version as a 4-tuple.
+
+    Note: we deliberately do NOT gate on FWU 0x18 ("updatable size"). That
+    value is the ME's total updatable region and includes partitions the
+    native tool does not stream (e.g. IVBP), so it is not the length of the
+    assembled stream and an equality check against it is meaningless.
     """
     problems = []
     img = image.fw_version
@@ -232,10 +252,5 @@ def check_against_platform(image: Image, running_version, updatable_size) -> lis
             f"image {image.fw_version_str} is not newer than running "
             f"{'.'.join(str(v) for v in running)}; same-or-older needs the "
             "allow-same-version path, which is not implemented")
-
-    if updatable_size is not None and image.code_size != updatable_size:
-        problems.append(
-            f"code partitions total {image.code_size} B but the ME reports "
-            f"{updatable_size} B updatable; image does not match this platform")
 
     return problems
