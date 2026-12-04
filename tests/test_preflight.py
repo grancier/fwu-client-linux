@@ -42,14 +42,6 @@ def test_parses_partitions_and_version():
     assert image.fw_version_str == "15.0.56.2834"
 
 
-def test_code_size_sums_only_code_partitions():
-    image = preflight.parse_image(
-        build_image(FULL + [("MFS", 0x20000, 0x5000)],
-                    {0x9000: (15, 0, 56, 2834)}))
-    assert image.code_size == sum(length for _, _, length in FULL)
-    assert image.partition("MFS").length == 0x5000
-
-
 def test_structure_passes_on_complete_image():
     image = preflight.parse_image(
         build_image(FULL, {0x9000: (15, 0, 56, 2834)}))
@@ -95,41 +87,22 @@ def _image_1500(version=(15, 0, 56, 2834)):
 
 
 def test_platform_gate_passes_for_a_genuine_upgrade():
-    image = _image_1500()
-    assert preflight.check_against_platform(
-        image, (15, 0, 42, 2384), image.code_size) == []
+    assert preflight.check_against_platform(_image_1500(), (15, 0, 42, 2384)) == []
 
 
 def test_downgrade_is_refused():
-    image = _image_1500((15, 0, 20, 1466))
     problems = preflight.check_against_platform(
-        image, (15, 0, 42, 2384), image.code_size)
+        _image_1500((15, 0, 20, 1466)), (15, 0, 42, 2384))
     assert any("not newer" in p for p in problems)
 
 
 def test_same_version_is_refused():
-    image = _image_1500((15, 0, 42, 2384))
     problems = preflight.check_against_platform(
-        image, (15, 0, 42, 2384), image.code_size)
+        _image_1500((15, 0, 42, 2384)), (15, 0, 42, 2384))
     assert any("not newer" in p for p in problems)
 
 
 def test_cross_major_is_refused():
-    image = _image_1500((16, 1, 0, 100))
     problems = preflight.check_against_platform(
-        image, (15, 0, 42, 2384), image.code_size)
+        _image_1500((16, 1, 0, 100)), (15, 0, 42, 2384))
     assert any("major version differs" in p for p in problems)
-
-
-def test_code_size_mismatch_is_refused():
-    """The ME's own updatable size must equal the image's code partitions."""
-    image = _image_1500()
-    problems = preflight.check_against_platform(
-        image, (15, 0, 42, 2384), image.code_size + 4096)
-    assert any("does not match this platform" in p for p in problems)
-
-
-def test_updatable_size_gate_can_be_skipped():
-    image = _image_1500()
-    assert preflight.check_against_platform(
-        image, (15, 0, 42, 2384), None) == []

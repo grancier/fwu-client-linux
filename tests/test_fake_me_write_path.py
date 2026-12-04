@@ -1,26 +1,40 @@
 """End-to-end exercise of the FWU write path against an in-memory fake ME.
 
-The real client's START/DATA/END sequence has never run, because nobody will
-fire it at live silicon. These tests run it in full against `fwu.testing.
-fake_me.FakeMe`, which enforces the observable FWU contract (ordering, env,
-declared length, and a structural check computed independently of fwu.update).
-
-A pass means the client obeys that contract; it is NOT evidence that a real
-flash would succeed -- the fake does not verify Intel signatures.
+The client's START/DATA/END sequence has never run on real silicon. These
+tests run it in full against `fwu.testing.fake_me.FakeMe`, whose END check
+reproduces the native tool's assembly contract (fixed FTPR, NFTP, RBEP lead,
+then the ME's 0x1A IUP inventory in order, skipping LOCL/WCOD and IUPs absent
+from the image) -- grounded in Intel's v15 Linux disassembly, not in the code
+under test. A pass means the client obeys that contract, NOT that a real flash
+would be accepted (no signature verification is modelled).
 """
 import pytest
 
 from fwu import flash, probe, update
-from fwu.preflight import CODE_PARTITIONS, parse_image
+from fwu.preflight import ImageError, parse_image
 from fwu.testing.fake_me import FakeMe, build_image
 
-# $FPT-table order == offset order here; FTPR is large enough to force several
-# DATA chunks over a 4096-byte channel (chunk ceiling 4084).
+# $FPT-table order (== offset order here) is deliberately NOT the native stream
+# order: IVBP sits first by offset, FTPR fourth. The native order leads with
+# FTPR regardless, so any lingering offset/table-order bug is visible.
 PARTITIONS = [
-    ("IVBP", 100), ("RBEP", 200), ("FTPR", 6000), ("NFTP", 3000),
+    ("IVBP", 300), ("RBEP", 500), ("NFTP", 4000), ("FTPR", 6000),
     ("PMCP", 300), ("PPHY", 150), ("PCHC", 120),
 ]
-CODE_TOTAL = sum(n for name, n in PARTITIONS if name in CODE_PARTITIONS)
+
+# The ME's 0x1A inventory order: not sorted, PCHC before PMCP, and it contains
+# LOCL (must be skipped) and SAMF (absent from the image -> skipped).
+INVENTORY = [
+    ("PCHC", (15, 0, 0, 1021)),
+    ("PMCP", (150, 2, 10, 1020)),
+    ("LOCL", (1, 0, 0, 0)),
+    ("PPHY", (12, 14, 215, 2015)),
+    ("SAMF", (1, 17, 0, 0)),
+]
+INV_NAMES = [n for n, _ in INVENTORY]
+
+# Native stream order for this image + inventory.
+EXPECTED_ORDER = ["FTPR", "NFTP", "RBEP", "PCHC", "PMCP", "PPHY"]
 
 
 @pytest.fixture
@@ -30,41 +44,52 @@ def image_bytes():
 
 @pytest.fixture
 def fake(image_bytes):
-    return FakeMe.from_image(image_bytes)
+    return FakeMe.from_image(image_bytes, iups=INVENTORY)
 
 
-def _payload(image_bytes):
-    payload, _ = parse_image(image_bytes).update_stream()
-    return payload
+def _stream(image_bytes):
+    return parse_image(image_bytes).update_stream(INV_NAMES)
 
 
-def test_oracle_matches_updatable_size(fake):
-    assert fake.updatable_size == CODE_TOTAL
+def test_update_stream_is_native_order(image_bytes):
+    _, used = _stream(image_bytes)
+    assert [name for name, _o, _l in used] == EXPECTED_ORDER
+
+
+def test_ivbp_and_skipped_iups_are_not_streamed(image_bytes):
+    _, used = _stream(image_bytes)
+    names = {name for name, _o, _l in used}
+    assert "IVBP" not in names     # present in image, not mandatory, not inventory
+    assert "LOCL" not in names     # inventory, but on the skip list
+    assert "SAMF" not in names     # inventory, but absent from the image
+
+
+def test_iup_tail_follows_inventory_not_sort(image_bytes):
+    _, used = _stream(image_bytes)
+    tail = [name for name, _o, _l in used][3:]
+    assert tail == ["PCHC", "PMCP", "PPHY"]   # inventory order, not sorted/offset
 
 
 def test_full_write_sequence_succeeds(image_bytes, fake):
-    payload = _payload(image_bytes)
-    assert len(payload) == CODE_TOTAL
-
+    payload, used = _stream(image_bytes)
     reply = flash.run_update(payload, device=fake, env=0)
 
     assert reply.ok
-    assert reply.code == update.END_RESPONSE_CODE      # 7
-    assert fake.committed == payload                   # every byte, in order
-    assert len(fake.committed) == fake.updatable_size
+    assert reply.code == update.END_RESPONSE_CODE       # 7
+    assert fake.committed == payload
+    assert [name for name, _o, _l in used] == EXPECTED_ORDER
 
 
 def test_progress_callback_sees_every_stage(image_bytes, fake):
     stages = []
-    flash.run_update(_payload(image_bytes), device=fake, env=0,
+    payload, _ = _stream(image_bytes)
+    flash.run_update(payload, device=fake, env=0,
                      progress=lambda stage, i, n, r: stages.append(stage))
-    assert stages[0] == "start"
-    assert stages[-1] == "end"
-    assert stages.count("data") >= 2                   # multi-chunk payload
+    assert stages[0] == "start" and stages[-1] == "end"
+    assert stages.count("data") >= 2
 
 
 def test_sending_the_raw_file_is_refused_at_start(image_bytes, fake):
-    """The file is larger than the updatable size, so START's length is wrong."""
     with pytest.raises(flash.UpdateAborted) as exc:
         flash.run_update(image_bytes, device=fake, env=0)
     assert "FWU_START refused" in str(exc.value)
@@ -72,27 +97,32 @@ def test_sending_the_raw_file_is_refused_at_start(image_bytes, fake):
 
 
 def test_wrong_environment_is_refused_at_start(image_bytes, fake):
+    payload, _ = _stream(image_bytes)
     with pytest.raises(flash.UpdateAborted) as exc:
-        flash.run_update(_payload(image_bytes), device=fake, env=1)
+        flash.run_update(payload, device=fake, env=1)
     assert "FWU_START refused" in str(exc.value)
     assert fake.committed is None
 
 
-def test_wrong_partition_order_is_refused_at_end(image_bytes, fake):
-    """Correct length and framing, wrong assembly order -> 0x2C9 at END."""
+def test_wrong_order_is_refused_at_end(image_bytes, fake):
+    """Right length and framing, wrong assembly order -> 0x2C9 at END."""
     img = parse_image(image_bytes)
-    code = sorted((p for p in img.partitions
-                   if p.name in CODE_PARTITIONS and p.present),
-                  key=lambda p: p.offset)
-    bad = b"".join(image_bytes[p.offset:p.offset + p.length]
-                   for p in reversed(code))
-    assert len(bad) == fake.updatable_size            # same length, wrong order
+    parts = img.stream_order(INV_NAMES)
+    bad = b"".join(image_bytes[p.offset:p.offset + p.length] for p in reversed(parts))
+    assert len(bad) == fake.updatable_size             # same length, wrong order
 
     with pytest.raises(flash.UpdateAborted) as exc:
         flash.run_update(bad, device=fake, env=0)
-    assert "FWU_END refused" in str(exc.value)
-    assert "0x2C9" in str(exc.value)
-    assert fake.committed is None                     # fail closed, nothing written
+    assert "FWU_END refused" in str(exc.value) and "0x2C9" in str(exc.value)
+    assert fake.committed is None
+
+
+def test_missing_mandatory_partition_raises():
+    img = build_image([("IVBP", 300), ("NFTP", 4000), ("FTPR", 6000),
+                       ("PMCP", 300), ("PCHC", 120)])   # no RBEP
+    with pytest.raises(ImageError) as exc:
+        parse_image(img).update_stream(INV_NAMES)
+    assert "RBEP" in str(exc.value)
 
 
 def test_preflight_passes_against_fake(image_bytes, fake, tmp_path, monkeypatch):
@@ -104,7 +134,7 @@ def test_preflight_passes_against_fake(image_bytes, fake, tmp_path, monkeypatch)
 
     assert report.ok, report.problems
     assert report.running_version == (15, 0, 42, 2384)
-    assert report.updatable_size == CODE_TOTAL
+    assert [n for n, _v in report.installed_iups] == INV_NAMES
     assert report.local_update_enabled is True
 
 
@@ -118,11 +148,10 @@ def test_probe_classifies_the_update_triple(fake):
 def test_discover_env_identifies_zero(fake):
     value, rows = flash.discover_env(device=fake)
     assert value == 0
-    by_env = dict(rows)
-    assert by_env[0x00] != by_env[0x01]               # env 0 distinguishable
+    assert dict(rows)[0x00] != dict(rows)[0x01]
 
 
 def test_updatable_size_retries_through_busy(image_bytes):
     from fwu import fwu as fwu_mod
-    fake = FakeMe.from_image(image_bytes, busy_toggle_0x18=True)
-    assert fwu_mod.get_updatable_size(device=fake) == CODE_TOTAL
+    fake = FakeMe.from_image(image_bytes, iups=INVENTORY, busy_toggle_0x18=True)
+    assert fwu_mod.get_updatable_size(device=fake) == fake.updatable_size

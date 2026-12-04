@@ -102,8 +102,7 @@ def run_preflight(image_path, device=None, expect_sha256=None) -> Preflight:
         report.installed_iups = []
 
     if running:
-        report.problems.extend(preflight.check_against_platform(
-            image, running, report.updatable_size or None))
+        report.problems.extend(preflight.check_against_platform(image, running))
 
     return report
 
