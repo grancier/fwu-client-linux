@@ -304,9 +304,8 @@ cat /sys/class/mei/mei0/fw_ver
   the dump from step 3. There is no software recovery.
 
 The fact that failures *usually* fail closed (the ME validates manifests and
-enforces ordering before it commits) is not a guarantee. This client is
-reverse-engineered and has never completed a real update; treat the brick case
-as the expected one and prepare for it.
+enforces ordering before it commits) is not a guarantee. This client has never 
+completed a real update; treat the brick case as the expected one and prepare for it.
 
 ### As a library
 
