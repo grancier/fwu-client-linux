@@ -9,6 +9,11 @@
 > update has ever succeeded with this client. The one full attempt made against
 > real hardware was refused by the ME at the final step.**
 >
+> **Assume a live run WILL brick the machine.** Do not run the write path on any
+> computer you cannot recover with an external SPI flash programmer, and never
+> on your only/production machine. See [Performing a live update](#performing-a-live-update-danger)
+> before you even consider `--commit`.
+>
 > **Writing CSME firmware is NOT reversible from software. A failed write is
 > recovered with an external SPI programmer, not a reboot. If that is not a
 > recovery path you are equipped and willing to use, do not run the write
@@ -30,11 +35,13 @@ drivers. No Intel binaries, no kernel modules, no vendor tooling.
 
 ## Status
 
-**Read and write paths both work.** The write path is implemented and its
-encoding is verified against Intel's own native Linux CSME 15.0 build. A first
-send reached `FWU_END` and was refused, because it transmitted the image file
-rather than the assembled code partitions; that is fixed and documented below,
-but a full send has not since been run to completion on hardware.
+**The read path works; the write path is implemented but unproven on silicon.**
+Its encoding and its stream-assembly order are verified against Intel's own
+native Linux CSME 15.0 build, instruction for instruction. A first send reached
+`FWU_END` and was refused; the assembly has since been corrected to the native
+order (see [What is actually transmitted](#what-is-actually-transmitted)), but a
+full send has **not** been run to completion on hardware, so acceptance at
+`FWU_END` is not demonstrated.
 
 | Capability | State |
 |---|---|
@@ -45,7 +52,7 @@ but a full send has not since been run to completion on hardware.
 | FWU `0x12` status, `0x18` updatable size, `0x1A` IUP inventory | working |
 | FWU `GET_VERSION` (command 0) | **rejected by CSME 15** — legacy path, see below |
 | `FWU_START` / `FWU_DATA` / `FWU_END` | implemented, encoding verified against Intel |
-| Update-stream assembly (code partitions) | working |
+| Update-stream assembly (native order, ME-driven) | implemented, verified against Intel; unproven at END |
 | FWU status decoding (295 codes) | working |
 | Image parsing and pre-write gates | working |
 
@@ -121,7 +128,11 @@ fwu/            the client library
   clients.py    MEI client GUIDs
   mkhi.py       MKHI informational queries
   fwu.py        FWU client queries and header codec
+  preflight.py  image parsing, gates, and stream assembly
+  update.py     FWU_START/DATA/END packet encoder
+  flash.py      the update driver (preflight -> START/DATA/END)
   cli.py        fwu-info entry point
+  testing/      an in-memory fake ME for offline write-path tests
 tests/          protocol unit tests, no hardware required
 research/       analysis tooling that regenerates every protocol finding
   analyze_pe.py   sections, GUIDs, imports, strings, transact sites
@@ -189,28 +200,35 @@ all preflight gates PASS
   identified FWU_ENV_MANUFACTURING = 0
 plan
   chunk size  : 4084 bytes
-  chunks      : 802
+  chunks      : 664
 DRY RUN. Nothing was sent to the update endpoint.
 ```
 
 Gates that must all pass before a byte is sent: image structure and mandatory
 partitions, the IUPs required since CSME 12, no overrun past end of image,
 digest match, ME state `ENABLED`, local firmware update enabled, image newer
-than running, same major version, and the image's code partitions totalling
-exactly the size the ME reports through command `0x18`.
+than running, and same major version.
 
 ### What is actually transmitted
 
-**Not the image file.** The ME receives the concatenated updatable code
-partitions, with no header, and `FWU_START` declares that length. Intel's
-own tool does the same: it sums the partition sizes, allocates a buffer of
-exactly that total, and copies the partitions into it end to end.
+**Not the image file.** The ME receives a plain concatenation of selected
+partitions, with no header, and `FWU_START` declares that length. The set and
+order are taken from the native tool and from the **running ME**, not from the
+image alone:
 
-For a 3,272,704-byte CSME 15.0 image the stream is 2,727,936 bytes, which is
-byte-for-byte what the ME reports as updatable. Sending the file instead is
-accepted chunk by chunk and then refused at `FWU_END` with status `0x2C9`,
-Wrong structure of Update Image. Data partitions such as `MFS` are normal
-in an update image; they are simply not sent.
+1. a fixed lead of **`FTPR`, `NFTP`, `RBEP`** (the order Intel's builder uses);
+2. then the IUPs the ME reports through FWU command `0x1A`, **in the ME's
+   order**, skipping `LOCL`/`WCOD` and skipping any IUP not present in the image.
+
+So the stream is *image × live ME*: run `0x1A` on the target, take that IUP
+list, and assemble in that order. Partitions in the `$FPT` that are neither in
+the lead nor in the ME's inventory — `IVBP`, data partitions such as `MFS` — are
+**not** sent. Note that FWU `0x18` ("updatable size") is **not** the stream
+length; it counts regions (e.g. `IVBP`) that the update does not transmit.
+
+Sending the image file, or the right bytes in the wrong order, is accepted
+chunk by chunk and then refused at `FWU_END` with status `0x2C9`, Wrong
+structure of Update Image.
 
 ### Status decoding
 
@@ -221,6 +239,74 @@ generated from the message table in their binary rather than transcribed.
 from fwu import status
 status.describe(0x2C9)   # 'Wrong structure of Update Image.'
 ```
+
+## Performing a live update (DANGER)
+
+> **Assume this will brick the machine.** The write path has never completed on
+> real hardware. Do not run `--commit` on a computer you cannot physically
+> recover with an external SPI flash programmer, and never on a machine whose
+> uptime you depend on (a router, a server, your only PC). Everything below is
+> written on the assumption that it fails.
+
+### Before you touch `--commit`
+
+1. **Pick the right machine.** A spare Intel box you can open and clip onto.
+   Not a remote host, not a production host, not the only path to your network.
+2. **Have the recovery kit in hand first, not after.** A hardware SPI programmer
+   (e.g. a CH341A) and a chip clip for the board's SPI flash. If the ME region
+   is corrupted, this is the *only* way back — a reboot will not do it, and on
+   most consumer boards the ME region is not host-writable, so `flashrom` from
+   the running OS cannot repair it.
+3. **Take a full external SPI dump of the flash chip with the programmer, twice,
+   and verify the two match.** This dump is your entire recovery plan. Keep it
+   off the machine.
+4. **Stable power.** A desktop on mains, ideally a UPS. Loss of power mid-write
+   is an unrecoverable outcome this tool cannot guard against.
+5. **A console you do not lose if the box goes down** — physical keyboard and
+   monitor, or a serial console on a *separate* machine. Do not drive a live
+   update over a network link that the update itself could take down.
+
+### The run
+
+```bash
+# 1. Dry run. Writes nothing. Read every line of the output.
+sudo fwu-flash /path/to/image.bin
+```
+
+Confirm, in that output: all preflight gates PASS; START/DATA/END are confirmed
+implemented; `FWU_ENV_MANUFACTURING` was identified (not merely assumed); and
+the printed stream begins `FTPR, NFTP, RBEP` followed by the ME's `0x1A` IUPs.
+If any of that is missing, stop.
+
+```bash
+# 2. Take and verify the external SPI backup now (programmer, not this tool).
+
+# 3. Commit. This is the only command that sends bytes to the update endpoint.
+sudo fwu-flash /path/to/image.bin --commit
+```
+
+`--commit` sends `FWU_START`, every `FWU_DATA` chunk, then `FWU_END`, all on one
+connection, and polls status afterward. Do **not** power off or reboot while it
+runs. On success it prints the post-update status and tells you to reboot.
+
+```bash
+# 4. Reboot, then confirm the new version.
+cat /sys/class/mei/mei0/fw_ver
+```
+
+### If it goes wrong
+
+- **Refused at `FWU_START` or a `FWU_DATA` chunk, or at `FWU_END` with `0x2C9`:**
+  the ME rejected the sequence or the assembled image and committed nothing; the
+  old firmware is intact. Read the status, do not retry blindly.
+- **The ME is unresponsive, or the machine will not boot:** this is the brick
+  case. Power down, clip the SPI programmer onto the flash chip, and write back
+  the dump from step 3. There is no software recovery.
+
+The fact that failures *usually* fail closed (the ME validates manifests and
+enforces ordering before it commits) is not a guarantee. This client is
+reverse-engineered and has never completed a real update; treat the brick case
+as the expected one and prepare for it.
 
 ### As a library
 
@@ -241,6 +327,7 @@ Established so far:
 | Command words seen | `0x040A`, `0x060A`, `0x080A`, `0x1B0A` |
 | `UpdateEnvironment` | must be `FWU_ENV_MANUFACTURING`; `FWU_ENV_IFU` is obsolete |
 | Update sequence | `FWU_START` (carries `UpdateEnvironment`) → `FWU_DATA` → `FWU_END` |
+| Stream assembly | `FTPR, NFTP, RBEP` then the ME's `0x1A` IUPs (skip `LOCL`/`WCOD`, present in image) |
 | Also present | `FWU_GET_RECOVERY_IMAGE_INFO` / `_DATA`, partial update by `PARTID` |
 
 FWU shares MKHI's header *shape* but not its group. Legacy tooling's bare u32
@@ -294,7 +381,8 @@ usable.
 
 Firmware updates over this interface are not reversible from software. A
 failed ME region write is recovered with an external SPI programmer, not a
-reboot.
+reboot. See [Performing a live update](#performing-a-live-update-danger) for the
+recovery kit you must have before running `--commit`.
 
 The ME rejects images whose manifests do not validate, so a wrong or corrupt
 payload fails closed. The hazard is a malformed *sequence*, not a bad image,
@@ -308,7 +396,8 @@ than corrupting it.
 
 `--commit` is the only thing that sends a byte to the update endpoint. Run it
 under `tmux`, because on a router or firewall the link carrying your session
-is the machine being updated.
+is the machine being updated — though you should not be running a live update
+on such a machine in the first place.
 
 ## Licence
 
