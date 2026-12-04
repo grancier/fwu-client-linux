@@ -97,6 +97,20 @@ class Image:
     def fw_version_str(self) -> str:
         return ".".join(str(v) for v in self.fw_version)
 
+    def code_partitions_in_order(self):
+        """The updatable code partitions, in ascending flash offset.
+
+        The ME reassembles the streamed bytes and checks the result's
+        structure at FWU_END, so the concatenation order matters. We order by
+        flash offset -- the image's own physical layout -- rather than by
+        $FPT-entry order, which is not guaranteed to be the same and which an
+        END structure check (status 0x2C9) would otherwise reject.
+        """
+        return sorted(
+            (p for p in self.partitions
+             if p.name in CODE_PARTITIONS and p.present),
+            key=lambda p: p.offset)
+
     def update_stream(self):
         """Assemble the bytes the ME expects to receive.
 
@@ -115,9 +129,7 @@ class Image:
         """
         chunks = []
         used = []
-        for part in self.partitions:
-            if part.name not in CODE_PARTITIONS or not part.present:
-                continue
+        for part in self.code_partitions_in_order():
             end = part.offset + part.length
             if end > self.size:
                 # Intel refuses the same way, its error 0x1F9, at 0x170a0.
